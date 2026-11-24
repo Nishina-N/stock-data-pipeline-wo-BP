@@ -432,9 +432,23 @@ def verify_trades(client):
     return ok
 
 
+class NotSubscribed(Exception):
+    """アドオン未契約。取得できないだけで、異常ではない。"""
+
+
 def fetch(client, dataset):
     cfg = DATASETS[dataset]
-    files = list_files(client, cfg['endpoint'])
+    try:
+        files = list_files(client, cfg['endpoint'])
+    except JQuantsError as e:
+        # 🔴 2026-09 に分足/ティックのアドオンを**意図的に解約**した。
+        #    以降 /bulk/list は 403 "not available on your subscription" を返す。
+        #    これは障害ではないので、トレースバックで落とさずスキップする
+        #    （落とすと本当の障害と見分けがつかなくなる）。
+        if '403' in str(e) and 'subscription' in str(e):
+            raise NotSubscribed(dataset)
+        raise
+
     total_gb = sum(f['Size'] for f in files) / 1e9
     logging.info(f'{dataset}: {len(files)} ファイル / {total_gb:.2f} GB(gz)')
 
@@ -480,11 +494,19 @@ def main():
     client = Client(min_interval=1.0)   # アドオンは 60 req/分
     ok = True
     for ds in targets:
-        if args.list:
-            show_list(client, ds)
+        try:
+            if args.list:
+                show_list(client, ds)
+                continue
+            if not args.convert_only:
+                fetch(client, ds)
+        except NotSubscribed:
+            logging.warning(
+                f'{ds}: アドオン未契約のためスキップします（2026-09 に解約）。'
+                f'手元の {PARQUET_ROOT}/{ds} は消さないこと ―― '
+                f'窓から外れた分は再契約しても戻りません。'
+                f'詳細は docs/JQUANTS_DATA.md')
             continue
-        if not args.convert_only:
-            fetch(client, ds)
         if not args.no_convert:
             convert(ds, allow_shrink=args.allow_shrink)
         if args.verify:
